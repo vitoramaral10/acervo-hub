@@ -208,18 +208,27 @@ pub async fn lookup(tmdb: &Tmdb, tmdb_id: u32) -> Result<(Movie, MovieExtras)> {
     Ok((movie, extras(&meta)))
 }
 
+/// O outro filme do catálogo que já mora na pasta `path`, fora `except`.
+fn folder_owner<'a>(
+    movies: &'a [CatalogMovie],
+    path: &str,
+    except: Option<i64>,
+) -> Option<&'a CatalogMovie> {
+    let path = path.trim_end_matches('/');
+    movies
+        .iter()
+        .find(|m| Some(m.id) != except && m.movie.path.trim_end_matches('/') == path)
+}
+
 /// Adiciona o filme ao catálogo, como dono. Devolve o id.
 ///
 /// # Errors
 ///
-/// Filme já no catálogo, TMDB inalcançável ou falha de escrita.
+/// Filme já no catálogo, pasta já ocupada por outro filme, TMDB
+/// inalcançável ou falha de escrita.
 pub async fn add(store: &Store, tmdb: &Tmdb, request: &AddRequest) -> Result<i64> {
-    if store
-        .movies()
-        .await?
-        .iter()
-        .any(|m| m.movie.tmdb_id == request.tmdb_id)
-    {
+    let movies = store.movies().await?;
+    if movies.iter().any(|m| m.movie.tmdb_id == request.tmdb_id) {
         bail!("o filme {} já está no catálogo", request.tmdb_id);
     }
     let (mut movie, extras) = lookup(tmdb, request.tmdb_id).await?;
@@ -229,6 +238,14 @@ pub async fn add(store: &Store, tmdb: &Tmdb, request: &AddRequest) -> Result<i64
         movie.imdb_id.as_deref(),
     );
     movie.path = format!("{}/{folder}", request.root_folder.trim_end_matches('/'));
+    // Dois filmes na mesma pasta: remover um com arquivos apagaria o do outro.
+    if let Some(other) = folder_owner(&movies, &movie.path, None) {
+        bail!(
+            "a pasta de `{}` já é de outro filme do catálogo: {}",
+            movie.title,
+            events::label(&other.movie.title, other.movie.year)
+        );
+    }
     movie.monitored = request.monitored;
     movie.added = Some(now_rfc3339());
     let id = store.add_movie(&movie, &extras).await?;
@@ -511,7 +528,8 @@ pub async fn delete_file(store: &Store, id: i64) -> Result<()> {
 ///
 /// # Errors
 ///
-/// Filme desconhecido, pasta fora das raízes ou falha de escrita.
+/// Filme desconhecido, pasta fora das raízes, pasta compartilhada com outro
+/// filme (com `delete_files`) ou falha de escrita.
 pub async fn remove(config: &Config, store: &Store, id: i64, delete_files: bool) -> Result<()> {
     remove_because(config, store, id, delete_files, delete_files, None)
         .await
@@ -534,12 +552,18 @@ pub async fn remove_because(
     delete_seed: bool,
     reason: Option<&str>,
 ) -> Result<Option<String>> {
-    let entry = store
-        .movies()
-        .await?
-        .into_iter()
+    let movies = store.movies().await?;
+    let entry = movies
+        .iter()
         .find(|m| m.id == id)
         .context("filme fora do catálogo")?;
+    if delete_files && let Some(other) = folder_owner(&movies, &entry.movie.path, Some(id)) {
+        bail!(
+            "a pasta `{}` também é de {}; nada apagado",
+            entry.movie.path,
+            events::label(&other.movie.title, other.movie.year)
+        );
+    }
     // Antes de apagar a pasta: depois dela, não há mais inode para casar.
     let downloads = if delete_files && delete_seed {
         downloads_of(config, &entry.movie.path)
@@ -623,6 +647,74 @@ pub async fn remove_because(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn folder_owner_acha_so_o_outro_filme_da_mesma_pasta() {
+        let one = |id, path: &str| {
+            let mut m = movie(None, None, None);
+            m.path = path.into();
+            CatalogMovie {
+                id,
+                movie: m,
+                extras: MovieExtras::default(),
+                priority: false,
+                subtitles: Vec::new(),
+            }
+        };
+        let movies = [one(1, "/f/A (2020)"), one(2, "/f/B (2021)/")];
+        assert_eq!(
+            folder_owner(&movies, "/f/A (2020)/", None).map(|m| m.id),
+            Some(1)
+        );
+        assert_eq!(
+            folder_owner(&movies, "/f/B (2021)", None).map(|m| m.id),
+            Some(2)
+        );
+        assert!(folder_owner(&movies, "/f/A (2020)", Some(1)).is_none());
+        assert!(folder_owner(&movies, "/f/C", None).is_none());
+    }
+
+    #[tokio::test]
+    async fn remover_nao_apaga_a_pasta_de_outro_filme() {
+        let Some(db) = acervo_store::testing::TestDb::new("remove_pasta_dividida").await else {
+            return;
+        };
+        let store = &db.store;
+        let root =
+            std::env::temp_dir().join(format!("acervo-pasta-dividida-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let folder = root.join("movies/Filme (2020)");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("f.mkv"), b"x").unwrap();
+        let settings = crate::settings::Settings::load(store.clone())
+            .await
+            .unwrap();
+        settings
+            .save_section(
+                crate::config::BIBLIOTECA,
+                serde_json::json!({
+                    "root_folders": [root.join("movies")],
+                    "series_root": root.join("series"),
+                }),
+            )
+            .await
+            .unwrap();
+        let config = settings.get();
+        let mut ids = Vec::new();
+        for tmdb_id in [1, 2] {
+            let mut m = movie(None, None, None);
+            m.tmdb_id = tmdb_id;
+            m.path = folder.display().to_string();
+            ids.push(store.add_movie(&m, &MovieExtras::default()).await.unwrap());
+        }
+        assert!(remove(&config, store, ids[0], true).await.is_err());
+        assert!(folder.join("f.mkv").exists());
+        assert_eq!(store.movies().await.unwrap().len(), 2);
+        remove(&config, store, ids[0], false).await.unwrap();
+        assert!(folder.join("f.mkv").exists());
+        assert_eq!(store.movies().await.unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[tokio::test]
     async fn filme_sumido_do_tmdb_vira_falha_legivel_e_fica_no_catalogo() {
