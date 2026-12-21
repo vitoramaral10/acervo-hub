@@ -145,7 +145,7 @@ pub fn plan(
 
 /// A raiz da biblioteca de uma pasta de obra (como o cliente vê): a raiz
 /// configurada mais longa que a contém; fora de todas, a pasta de cima.
-fn root_of(folder: &str, roots: &[&str]) -> PathBuf {
+pub(crate) fn root_of(folder: &str, roots: &[&str]) -> PathBuf {
     let folder = Path::new(folder);
     roots
         .iter()
@@ -169,7 +169,8 @@ fn presence(path: &Path) -> Presence {
 
 /// Lê as raízes e os arquivos. `None` é registro sem caminho, que
 /// vira [`Presence::Unknown`]. Devolve se todas as raízes existem (como
-/// pasta) e a presença de cada arquivo, na ordem.
+/// pasta com algo dentro: vazia é disco desmontado, como em
+/// [`crate::marks`]) e a presença de cada arquivo, na ordem.
 ///
 /// # Errors
 ///
@@ -181,7 +182,7 @@ async fn read_disk(
     let (absent, seen) = tokio::task::spawn_blocking(move || {
         let absent: Vec<PathBuf> = roots
             .into_iter()
-            .filter(|root| !std::fs::metadata(root).is_ok_and(|m| m.is_dir()))
+            .filter(|root| std::fs::read_dir(root).map_or(true, |mut e| e.next().is_none()))
             .collect();
         let seen: Vec<Presence> = files
             .iter()
@@ -986,6 +987,24 @@ mod tests {
             plan(false, &[], &HashSet::new(), Trigger::Manual).refused,
             None
         );
+    }
+
+    #[tokio::test]
+    async fn raiz_vazia_conta_como_ausente_mesmo_com_a_outra_cheia() {
+        let base = std::env::temp_dir().join(format!("acervo-heal-{}", std::process::id()));
+        let (cheia, vazia) = (base.join("filmes-a"), base.join("filmes-b"));
+        std::fs::create_dir_all(&vazia).unwrap();
+        std::fs::create_dir_all(cheia.join("Filme (2020)")).unwrap();
+        let (ok, _) = read_disk(vec![cheia.clone(), vazia.clone()], vec![])
+            .await
+            .unwrap();
+        let (ok_so_cheia, _) = read_disk(vec![cheia], vec![]).await.unwrap();
+        std::fs::remove_dir_all(&base).unwrap();
+        assert!(
+            !ok,
+            "raiz vazia (disco desmontado) tem de recusar com NoRoot"
+        );
+        assert!(ok_so_cheia);
     }
 
     #[test]

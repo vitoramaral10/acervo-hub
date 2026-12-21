@@ -35,6 +35,9 @@ use crate::web::{Shared, Web, WebResult, anyhow_bad, bad, enter, fail, ok};
 /// O motivo que vai à frente da mensagem do evento de filme removido.
 const REASON: &str = "marcado para apagar";
 
+/// Por que a marca não sai com a biblioteca fora do ar.
+const UNMOUNTED: &str = "a raiz da biblioteca não existe ou está vazia (disco desmontado?)";
+
 pub fn router(web: Arc<Web>) -> Router {
     routes().with_state(web)
 }
@@ -181,6 +184,44 @@ fn describe(
 
 // ---------------------------------------------------------------- apagar
 
+/// Raiz ausente ou vazia é disco desmontado: a obra não sumiu. Qualquer erro
+/// de leitura também segura. Bloqueia.
+fn unmounted(folder: &str, roots: &[String]) -> bool {
+    let roots: Vec<&str> = roots.iter().map(String::as_str).collect();
+    let root = crate::heal::root_of(folder, &roots);
+    std::fs::read_dir(root).map_or(true, |mut entries| entries.next().is_none())
+}
+
+/// [`unmounted`] sem bloquear o runtime.
+async fn root_lost(folder: &str, roots: &[String]) -> bool {
+    let (folder, roots) = (folder.to_owned(), roots.to_vec());
+    tokio::task::spawn_blocking(move || unmounted(&folder, &roots))
+        .await
+        .unwrap_or(true)
+}
+
+/// A marca tem arquivo no catálogo e a raiz dele está fora do ar? Sem arquivo
+/// no catálogo não há o que proteger, e a obra não fica presa numa biblioteca
+/// nova e vazia. Bloqueia.
+fn mark_unmounted(
+    target: MarkTarget,
+    movies: &[CatalogMovie],
+    series: &[CatalogSeries],
+    library: &crate::config::LibraryConfig,
+) -> bool {
+    match target {
+        MarkTarget::Movie(id) => movies.iter().find(|m| m.id == id).is_some_and(|m| {
+            m.movie.file.is_some() && unmounted(&m.movie.path, &library.root_folders)
+        }),
+        MarkTarget::Series { series_id, season } => {
+            series.iter().find(|s| s.id == series_id).is_some_and(|s| {
+                !series_scope(s, season).episode_ids.is_empty()
+                    && unmounted(&s.series.path, std::slice::from_ref(&library.series_root))
+            })
+        }
+    }
+}
+
 /// Uma marca apagada.
 #[derive(Debug, Clone, Serialize)]
 pub struct Purged {
@@ -225,6 +266,11 @@ async fn purge_movie(
 ) -> Outcome {
     let title = crate::events::label(&entry.movie.title, entry.movie.year);
     let size = movie_size(entry);
+    if entry.movie.file.is_some()
+        && root_lost(&entry.movie.path, &config.library.root_folders).await
+    {
+        return Err((title, UNMOUNTED.into()));
+    }
     match crate::library::remove_because(config, store, entry.id, true, true, Some(REASON)).await {
         Ok(None) => Ok((title, size)),
         Ok(Some(download)) => {
@@ -264,6 +310,15 @@ async fn purge_series(
         season.map_or_else(|| "série inteira".into(), season_name)
     );
     let scope = series_scope(&entry, season);
+    if !scope.episode_ids.is_empty()
+        && root_lost(
+            &entry.series.path,
+            std::slice::from_ref(&config.library.series_root),
+        )
+        .await
+    {
+        return Err((title, UNMOUNTED.into()));
+    }
     if !scope.episode_ids.is_empty() {
         match crate::series::remove::delete_episodes(config, store, series_id, &scope.episode_ids)
             .await
@@ -542,15 +597,20 @@ pub async fn purge_due(
     let (movies, series) = tokio::try_join!(store.movies(), store.series_list())?;
     let unreadable = !inventory.unreadable.is_empty();
     let inventory = inventory.clone();
+    let library = config.library.clone();
     let checked = tokio::task::spawn_blocking(move || {
         let (owed, seen) = torrent_inodes(&inventory);
         marks
             .into_iter()
             .map(|mark| {
                 let (title, linked) = mark_files(mark.target, &movies, &series);
-                let reason = match &linked {
-                    Ok(linked) => hold(linked, &owed, &seen, unreadable),
-                    Err(_) => Some("arquivos da biblioteca ilegíveis"),
+                let reason = if mark_unmounted(mark.target, &movies, &series, &library) {
+                    Some(UNMOUNTED)
+                } else {
+                    match &linked {
+                        Ok(linked) => hold(linked, &owed, &seen, unreadable),
+                        Err(_) => Some("arquivos da biblioteca ilegíveis"),
+                    }
                 };
                 (mark.target, title, reason)
             })
@@ -1508,6 +1568,96 @@ mod tests {
             store.deletion_marks().await.unwrap()[0].target,
             MarkTarget::Movie(devendo_id)
         );
+        let _ = std::fs::remove_dir_all(&root);
+        db.drop().await;
+    }
+
+    #[tokio::test]
+    async fn biblioteca_desmontada_segura_as_marcas() {
+        let Some(db) = acervo_store::testing::TestDb::new("para_apagar_desmontada").await else {
+            return;
+        };
+        let store = &db.store;
+        let root = std::env::temp_dir().join(format!(
+            "acervo-para-apagar-desmontada-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let movie_file = root.join("movies/Visto (2024)/Visto.mkv");
+        let episode_file_path = root.join("series/Show/Season 01/e1.mkv");
+        let settings = Settings::load(store.clone()).await.unwrap();
+        settings
+            .save_section(
+                crate::config::BIBLIOTECA,
+                json!({
+                    "root_folders": [root.join("movies")],
+                    "series_root": root.join("series"),
+                }),
+            )
+            .await
+            .unwrap();
+        let config = settings.get();
+        let mut title = movie("Visto", 4000);
+        title.path = root.join("movies/Visto (2024)").display().to_string();
+        let movie_id = store
+            .add_movie(&title, &MovieExtras::default())
+            .await
+            .unwrap();
+        let mut title = show();
+        title.path = root.join("series/Show").display().to_string();
+        let series_id = store.add_series(&title, &[episode(1, 1)]).await.unwrap();
+        let entry = store.series(series_id).await.unwrap().unwrap();
+        store
+            .add_episode_file(
+                series_id,
+                &episode_file("Season 01/e1.mkv", 100),
+                &[entry.episodes[0].id],
+            )
+            .await
+            .unwrap();
+        let targets = [
+            MarkTarget::Movie(movie_id),
+            MarkTarget::Series {
+                series_id,
+                season: Some(1),
+            },
+        ];
+        store
+            .mark_for_deletion(&targets, "2026-10-30T00:00:00Z")
+            .await
+            .unwrap();
+        let inventory = acervo_core::Inventory::new(acervo_core::Allocated::ZERO);
+
+        // (a) raízes inexistentes; (b) raízes criadas e vazias.
+        for created in [false, true] {
+            if created {
+                std::fs::create_dir_all(root.join("movies")).unwrap();
+                std::fs::create_dir_all(root.join("series")).unwrap();
+            }
+            let due = purge_due(&config, store, &inventory).await.unwrap();
+
+            assert!(due.apagado.is_none(), "{due:?}");
+            assert_eq!(due.esperando.len(), 2, "{:?}", due.esperando);
+            assert!(due.esperando.iter().all(|w| w.contains("disco desmontado")));
+            assert_eq!(store.deletion_marks().await.unwrap().len(), 2);
+            assert_eq!(store.movies().await.unwrap().len(), 1);
+            let entry = store.series(series_id).await.unwrap().unwrap();
+            assert_eq!(entry.files.len(), 1);
+            assert!(entry.episodes.iter().all(|e| e.skip.is_none()));
+        }
+
+        // O botão passa pelo mesmo caminho: raiz vazia, duas falhas.
+        let report = purge(&config, store, &targets).await.unwrap();
+        assert_eq!(report.falhas.len(), 2, "{report:?}");
+        assert!(report.apagados.is_empty(), "{report:?}");
+        assert_eq!(store.deletion_marks().await.unwrap().len(), 2);
+
+        // Montado de novo: sai.
+        write(&movie_file);
+        write(&episode_file_path);
+        let due = purge_due(&config, store, &inventory).await.unwrap();
+        assert_eq!(due.apagado.expect("saem").apagados.len(), 2);
+        assert!(!movie_file.exists());
         let _ = std::fs::remove_dir_all(&root);
         db.drop().await;
     }
