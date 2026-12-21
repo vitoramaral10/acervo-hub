@@ -214,6 +214,8 @@ ou todas de uma vez.
 - o **marcado para apagar** cujo torrent já cumpriu a obrigação de seed do indexador
   (ou que não tem torrent), pelo mesmo caminho do botão da tela Para apagar. Com torrent
   ilegível no cliente, o marcado com arquivo que nenhum torrent lido explica espera.
+  Raiz da biblioteca ausente ou vazia (disco desmontado) segura as marcas, no ciclo e no
+  botão.
 
 Só na categoria de `biblioteca.category`. A política é fixa: 3 strikes; privados têm
 7 dias de seed antes de sair, mesmo pausados (a regra de hit&run comum: ratio

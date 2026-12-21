@@ -83,7 +83,7 @@ impl CycleReport {
         }
         if !self.marcas.esperando.is_empty() {
             parts.push(format!(
-                "{} marcado(s) esperando o seed",
+                "{} marcado(s) esperando",
                 self.marcas.esperando.len()
             ));
         }
@@ -209,7 +209,7 @@ pub async fn run(config: &Config, store: &acervo_store::Store) -> Result<CycleRe
     match crate::marks::purge_due(config, store, inventory).await {
         Ok(due) => {
             if !due.esperando.is_empty() {
-                tracing::info!(marcas = ?due.esperando, "marcados esperando o seed");
+                tracing::info!(marcas = ?due.esperando, "marcados esperando");
             }
             result.marcas = due;
         }
@@ -262,7 +262,7 @@ mod tests {
             r.summary(),
             (
                 true,
-                "1 marcado(s) apagado(s); 1 marcado(s) esperando o seed".into()
+                "1 marcado(s) apagado(s); 1 marcado(s) esperando".into()
             )
         );
     }
